@@ -1,0 +1,2 @@
+Normal weight: 1.9441
+Pneumonia weight: 0.6731
