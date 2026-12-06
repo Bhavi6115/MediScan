@@ -1,0 +1,15 @@
+tensorflow
+torch
+torchvision
+timm
+albumentations
+grad-cam
+scikit-learn
+matplotlib
+seaborn
+pandas
+numpy
+pillow
+opencv-python
+streamlit
+mlflow

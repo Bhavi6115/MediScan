@@ -1,0 +1,19 @@
+# Data
+data/
+*.zip
+
+# Model weights
+models/*.pt
+models/*.pth
+models/*.h5
+
+# Notebook outputs
+.ipynb_checkpoints/
+
+# Python
+__pycache__/
+*.pyc
+.env
+
+# OS
+.DS_Store
