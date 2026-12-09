@@ -12,6 +12,15 @@ IMG_SIZE = (224, 224)
 BATCH_SIZE = 32
 
 def get_datasets():
+    # --- DATA AUGMENTATION ---
+    # This only runs during training to help the model learn better
+    data_augmentation = tf.keras.Sequential([
+        tf.keras.layers.RandomFlip("horizontal"),
+        tf.keras.layers.RandomRotation(0.1), 
+        tf.keras.layers.RandomZoom(0.1),     
+        tf.keras.layers.RandomContrast(0.1)  
+    ])
+
     # 1. Split train into 85% train / 15% val
     train_ds = tf.keras.utils.image_dataset_from_directory(
         os.path.join(DATA_DIR, 'train'),
@@ -44,6 +53,9 @@ def get_datasets():
     # 3. Normalize (Rescale pixel values from 0-255 to 0-1)
     normalization_layer = tf.keras.layers.Rescaling(1./255)
     
+    # APPLY AUGMENTATION ONLY TO TRAIN_DS
+    train_ds = train_ds.map(lambda x, y: (data_augmentation(x, training=True), y))
+    
     train_ds = train_ds.map(lambda x, y: (normalization_layer(x), y))
     val_ds = val_ds.map(lambda x, y: (normalization_layer(x), y))
     test_ds = test_ds.map(lambda x, y: (normalization_layer(x), y))
@@ -71,7 +83,7 @@ def get_class_weights():
 
 # --- This block only runs if you execute the file directly ---
 if __name__ == "__main__":
-    print("Testing dataset loading...")
+    print("Testing dataset loading with augmentation...")
     train_ds, val_ds, test_ds = get_datasets()
     weights = get_class_weights()
     
