@@ -1,0 +1,4 @@
+Total test images: 624
+Total misclassified: 171
+False Positives (Normal -> Pneumonia): 168
+False Negatives (Pneumonia -> Normal): 3

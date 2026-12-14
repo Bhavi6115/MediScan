@@ -1,0 +1,4 @@
+run_name,architecture,epochs,learning_rate,val_accuracy,val_loss,notes
+ResNet50_Baseline_Frozen,ResNet50,10,0.001,0.8274,0.5066,"Frozen base, custom head only"
+ResNet50_FineTuned,ResNet50,5,1e-05,0.9527,0.1328,Gradual unfreezing + fine-tuning (Best Model)
+EfficientNetB0_2Epochs,EfficientNet-B0,2,0.001,0.757,,Comparison baseline
