@@ -18,3 +18,9 @@ __pycache__/
 # OS
 .DS_Store
 *.keras
+
+*.keras
+models/*.h5
+mlflow.db
+mlruns/
+*.db
