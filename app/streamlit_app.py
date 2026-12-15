@@ -19,7 +19,7 @@ MODELS_DIR = os.path.join(BASE_DIR, "models")
 os.makedirs(MODELS_DIR, exist_ok=True)
 
 # Paste your Google Drive FILE ID here for cloud deployment
-GDRIVE_FILE_ID = "PASTE_YOUR_DRIVE_FILE_ID_HERE"
+GDRIVE_FILE_ID = "1EacaSjSELXFhNg7X47WAR_Cpwc6iQrUM"
 
 IMG_SIZE = (224, 224)
 DISPLAY_SIZE = (512, 512)
