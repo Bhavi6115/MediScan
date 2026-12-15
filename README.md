@@ -640,6 +640,9 @@ Potential future enhancements include:
 
 **Repository:** [MediScan](https://github.com/Bhavi6115/MediScan)
 
+## 🌐 Live Web Application
+- **Deployed App:** https://bhavi6115-mediscan-appstreamlit-app-wcsivc.streamlit.app/
+
 ---
 
 ### ⭐ Acknowledgements
