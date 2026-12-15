@@ -2,6 +2,8 @@ import os
 os.environ["TF_CPP_MIN_LOG_LEVEL"] = "2"
 
 import io
+import time
+from datetime import datetime
 import numpy as np
 import pandas as pd
 import cv2
@@ -16,9 +18,13 @@ import streamlit as st
 # =========================================================
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MODELS_DIR = os.path.join(BASE_DIR, "models")
+REPORTS_DIR = os.path.join(BASE_DIR, "reports")
 os.makedirs(MODELS_DIR, exist_ok=True)
+os.makedirs(REPORTS_DIR, exist_ok=True)
 
-# Paste your Google Drive FILE ID here for cloud deployment
+HISTORY_CSV = os.path.join(REPORTS_DIR, "prediction_history.csv")
+
+# ⚠️ PASTE YOUR GOOGLE DRIVE FILE ID HERE:
 GDRIVE_FILE_ID = "1EacaSjSELXFhNg7X47WAR_Cpwc6iQrUM"
 
 IMG_SIZE = (224, 224)
@@ -58,13 +64,11 @@ header[data-testid="stHeader"] {
     max-width: 1350px;
 }
 
-/* Sidebar */
 section[data-testid="stSidebar"] {
     background: linear-gradient(180deg, #0b1322 0%, #060a12 100%);
     border-right: 1px solid rgba(56, 189, 248, 0.15);
 }
 
-/* Hero Banner */
 .hero-card {
     background: linear-gradient(135deg, rgba(14, 165, 233, 0.14) 0%, rgba(6, 182, 212, 0.07) 50%, rgba(15, 23, 42, 0.85) 100%);
     border: 1px solid rgba(56, 189, 248, 0.28);
@@ -121,7 +125,6 @@ section[data-testid="stSidebar"] {
     border-color: rgba(167, 139, 250, 0.35);
 }
 
-/* Prediction Result Cards */
 .result-card {
     border-radius: 18px;
     padding: 22px 24px;
@@ -141,6 +144,11 @@ section[data-testid="stSidebar"] {
     border: 1px solid rgba(52, 211, 153, 0.45);
 }
 
+.result-ignored {
+    background: linear-gradient(135deg, rgba(148, 163, 184, 0.16), rgba(30, 41, 59, 0.35));
+    border: 1px solid rgba(148, 163, 184, 0.4);
+}
+
 .result-label {
     font-size: 1.55rem;
     font-weight: 800;
@@ -150,6 +158,7 @@ section[data-testid="stSidebar"] {
 
 .result-pneumonia .result-label { color: #fca5a5; }
 .result-normal .result-label { color: #6ee7b7; }
+.result-ignored .result-label { color: #cbd5e1; }
 
 .result-conf {
     font-size: 1.05rem;
@@ -163,7 +172,6 @@ section[data-testid="stSidebar"] {
     margin-top: 6px;
 }
 
-/* Metric mini cards */
 .metric-grid {
     display: grid;
     grid-template-columns: repeat(3, 1fr);
@@ -193,7 +201,6 @@ section[data-testid="stSidebar"] {
     margin-top: 3px;
 }
 
-/* Uploader */
 [data-testid="stFileUploader"] {
     background: rgba(15, 23, 42, 0.55);
     border: 1.5px dashed rgba(56, 189, 248, 0.42);
@@ -201,7 +208,6 @@ section[data-testid="stSidebar"] {
     padding: 10px 14px;
 }
 
-/* Tabs */
 .stTabs [data-baseweb="tab-list"] {
     gap: 10px;
     border-bottom: 1px solid rgba(148, 163, 184, 0.18);
@@ -223,7 +229,6 @@ section[data-testid="stSidebar"] {
     border-color: rgba(56, 189, 248, 0.45) !important;
 }
 
-/* Footer disclaimer */
 .footer-note {
     margin-top: 34px;
     padding: 16px 20px;
@@ -239,7 +244,103 @@ section[data-testid="stSidebar"] {
 
 
 # =========================================================
-#  MODEL LOADING (LOCAL + CLOUD AUTO-DOWNLOAD)
+#  X-RAY GUARD
+# =========================================================
+def is_chest_xray(pil_img: Image.Image):
+    rgb = pil_img.convert("RGB")
+    arr = np.array(rgb, dtype=np.float32)
+    h, w, _ = arr.shape
+    gray = np.mean(arr, axis=2)
+
+    channel_spread = float(np.mean(np.max(arr, axis=2) - np.min(arr, axis=2)))
+    if channel_spread > 18.0:
+        return False, "Color photograph detected. Chest X-rays must be grayscale/monochrome."
+
+    if float(gray.std()) < 12.0:
+        return False, "Image is nearly blank or has almost no radiographic contrast."
+
+    aspect = w / max(h, 1)
+    if aspect < 0.40 or aspect > 2.00:
+        return False, f"Unusual aspect ratio ({aspect:.2f}). Expected a square/portrait chest radiograph."
+
+    small = cv2.resize(gray, (128, 128))
+    sym_corr = float(np.corrcoef(small.flatten(), np.fliplr(small).flatten())[0, 1])
+    if sym_corr < 0.18:
+        return False, "Image lacks bilateral chest symmetry. This does not appear to be a chest X-ray."
+
+    border_mask = np.zeros_like(gray, dtype=bool)
+    b = max(2, int(min(h, w) * 0.08))
+    border_mask[:b, :] = True
+    border_mask[-b:, :] = True
+    border_mask[:, :b] = True
+    border_mask[:, -b:] = True
+    dark_border_ratio = float(np.mean(gray[border_mask] < 50.0))
+
+    ch, cw = max(1, h // 10), max(1, w // 10)
+    corners = [
+        gray[:ch, :cw],
+        gray[:ch, -cw:],
+        gray[-ch:, :cw],
+        gray[-ch:, -cw:],
+    ]
+    corner_mean = float(np.mean([c.mean() for c in corners]))
+
+    if corner_mean > 140.0 and dark_border_ratio < 0.02:
+        return False, "Bright background detected. This looks like a regular photo, not a chest radiograph."
+
+    return True, "Valid chest X-ray format."
+
+
+# =========================================================
+#  HISTORY STORAGE (SESSION + CSV)
+# =========================================================
+HISTORY_COLS = [
+    "timestamp",
+    "filename",
+    "source",
+    "status",
+    "confidence_pct",
+    "pneumonia_prob",
+    "inference_ms",
+    "reason",
+]
+
+
+def load_history_from_csv():
+    if os.path.exists(HISTORY_CSV):
+        try:
+            df = pd.read_csv(HISTORY_CSV)
+            return df.to_dict("records")
+        except Exception:
+            return []
+    return []
+
+
+def init_history():
+    if "prediction_history" not in st.session_state:
+        st.session_state["prediction_history"] = load_history_from_csv()
+
+
+def save_history_to_csv():
+    try:
+        df = pd.DataFrame(st.session_state["prediction_history"], columns=HISTORY_COLS)
+        df.to_csv(HISTORY_CSV, index=False)
+    except Exception:
+        pass
+
+
+def append_history(record: dict):
+    if "prediction_history" not in st.session_state:
+        st.session_state["prediction_history"] = []
+    st.session_state["prediction_history"].append(record)
+    save_history_to_csv()
+
+
+init_history()
+
+
+# =========================================================
+#  MODEL LOADING
 # =========================================================
 @st.cache_resource
 def load_model():
@@ -253,9 +354,8 @@ def load_model():
         if os.path.exists(path):
             return tf.keras.models.load_model(path, compile=False), os.path.basename(path)
 
-    # If not found locally, try downloading from Google Drive (cloud only)
     if GDRIVE_FILE_ID and "PASTE_YOUR" not in GDRIVE_FILE_ID:
-        import gdown  # Lazy import so local runs don't require gdown
+        import gdown
         target_path = os.path.join(MODELS_DIR, "resnet50_finetuned.h5")
         url = f"https://drive.google.com/uc?id={GDRIVE_FILE_ID}"
         gdown.download(url, target_path, quiet=False)
@@ -269,10 +369,9 @@ def load_model():
 
 
 # =========================================================
-#  GRAD-CAM ENGINE (KERAS 3 COMPATIBLE)
+#  GRAD-CAM ENGINE
 # =========================================================
 def make_gradcam(img_array, model):
-    # Force graph build
     _ = model.predict(img_array, verbose=0)
 
     base_model = model.layers[0]
@@ -290,10 +389,7 @@ def make_gradcam(img_array, model):
     with tf.GradientTape() as tape:
         conv_out, preds = grad_model(img_array)
         prob = float(preds[0][0])
-        if prob >= 0.5:
-            loss = preds[:, 0]          # Pneumonia evidence
-        else:
-            loss = 1.0 - preds[:, 0]    # Normal evidence
+        loss = preds[:, 0] if prob >= 0.5 else (1.0 - preds[:, 0])
 
     grads = tape.gradient(loss, conv_out)
     pooled_grads = tf.reduce_mean(grads, axis=(0, 1, 2))
@@ -302,8 +398,7 @@ def make_gradcam(img_array, model):
     heatmap = conv_out @ pooled_grads[..., tf.newaxis]
     heatmap = tf.squeeze(heatmap)
     heatmap = tf.maximum(heatmap, 0) / (tf.math.reduce_max(heatmap) + 1e-10)
-    heatmap = np.nan_to_num(heatmap.numpy())
-    return heatmap
+    return np.nan_to_num(heatmap.numpy())
 
 
 def overlay_gradcam(orig_rgb: np.ndarray, heatmap: np.ndarray, alpha: float = 0.42):
@@ -326,22 +421,23 @@ def preprocess_pil(pil_img: Image.Image):
 
 
 # =========================================================
-#  HERO HEADER
+#  HERO
 # =========================================================
 st.markdown("""
 <div class="hero-card">
     <div class="hero-title">🩻 MediScan AI — Pneumonia Detection</div>
     <div class="hero-subtitle">
-        Deep learning chest X-ray classifier built with <b>ResNet50 Transfer Learning</b>
-        and <b>Grad-CAM Explainability</b>. Upload an X-ray to get an instant classification,
-        confidence score, and visual attention heatmap.
+        Real-time Chest X-ray classification with <b>ResNet50 Transfer Learning</b>,
+        <b>Grad-CAM Explainability</b>, live inference latency tracking, and prediction history.
+        Non-X-ray uploads are automatically ignored.
     </div>
     <div class="badge-row">
         <span class="pill">ResNet50 Fine-Tuned</span>
         <span class="pill-green pill">95.27% Val Accuracy</span>
         <span class="pill-green pill">ROC-AUC 0.928</span>
         <span class="pill-purple pill">Grad-CAM Explainability</span>
-        <span class="pill">TF / Keras</span>
+        <span class="pill">Real-Time History</span>
+        <span class="pill">X-Ray Guard</span>
     </div>
 </div>
 """, unsafe_allow_html=True)
@@ -375,12 +471,12 @@ with st.sidebar:
     st.metric("EfficientNet-B0 (2 ep)", "75.70%")
 
     st.divider()
-    st.markdown("### 🖼️ How Grad-CAM Works")
-    st.caption(
-        "Grad-CAM computes gradients of the predicted class with respect to the "
-        "final convolutional block (`conv5_block3_out`) and overlays a jet heatmap. "
-        "Red/yellow zones indicate regions that strongly influenced the prediction."
-    )
+    st.markdown("### 🕒 Session Summary")
+    hist = st.session_state.get("prediction_history", [])
+    st.write(f"**Logged scans:** {len(hist)}")
+    if hist:
+        last = hist[-1]
+        st.caption(f"Last: `{last.get('status', '-')}` — {last.get('inference_ms', 0)} ms")
 
     st.divider()
     st.markdown("### ⚠️ Clinical Notice")
@@ -390,12 +486,16 @@ with st.sidebar:
     )
 
 # =========================================================
-#  TABS: SINGLE PREDICTION + BATCH PREDICTION
+#  TABS
 # =========================================================
-tab_single, tab_batch = st.tabs(["🔍 Single X-Ray Analysis", "📦 Batch Prediction & CSV Export"])
+tab_single, tab_batch, tab_history = st.tabs([
+    "🔍 Single X-Ray Analysis",
+    "📦 Batch Prediction & CSV",
+    "📈 Real-Time History & Analytics",
+])
 
 # ---------------------------------------------------------
-#  TAB 1 — SINGLE IMAGE + GRAD-CAM
+#  TAB 1 — SINGLE
 # ---------------------------------------------------------
 with tab_single:
     uploaded_file = st.file_uploader(
@@ -406,85 +506,126 @@ with tab_single:
 
     if uploaded_file is not None and model_ready:
         pil_img = Image.open(uploaded_file).convert("RGB")
-        img_batch, orig_rgb = preprocess_pil(pil_img)
+        valid_xray, reason = is_chest_xray(pil_img)
 
-        with st.spinner("Running inference and generating Grad-CAM..."):
-            pred_prob = float(model.predict(img_batch, verbose=0)[0][0])
-            label = "PNEUMONIA" if pred_prob >= 0.5 else "NORMAL"
-            confidence = pred_prob if pred_prob >= 0.5 else (1.0 - pred_prob)
-            heatmap = make_gradcam(img_batch, model)
-            orig_disp, heat_only, cam_overlay = overlay_gradcam(orig_rgb, heatmap)
-
-        pil_overlay = Image.fromarray(cam_overlay)
-        buf = io.BytesIO()
-        pil_overlay.save(buf, format="PNG")
-        overlay_bytes = buf.getvalue()
-
-        col1, col2, col3 = st.columns([1.1, 1.1, 1.0], gap="large")
-
-        with col1:
-            st.markdown("#### 🩻 Original X-Ray")
-            st.image(orig_disp, use_container_width=True, caption=f"Uploaded: {uploaded_file.name}")
-
-        with col2:
-            st.markdown("#### 🔥 Grad-CAM Attention Overlay")
-            st.image(cam_overlay, use_container_width=True)
-            st.caption("Red/Yellow = highest contribution to model decision • Blue = low contribution")
-
-        with col3:
-            st.markdown("#### 🎯 Prediction")
-            card_cls = "result-pneumonia" if label == "PNEUMONIA" else "result-normal"
+        if not valid_xray:
+            ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            append_history({
+                "timestamp": ts,
+                "filename": uploaded_file.name,
+                "source": "single",
+                "status": "IGNORED",
+                "confidence_pct": 0.0,
+                "pneumonia_prob": "",
+                "inference_ms": 0.0,
+                "reason": reason,
+            })
             st.markdown(f"""
-            <div class="result-card {card_cls}">
-                <div class="result-label">{label}</div>
-                <div class="result-conf">Confidence: {confidence * 100:.2f}%</div>
-                <div class="result-sub">Raw Pneumonia Probability: {pred_prob:.4f}</div>
+            <div class="result-card result-ignored">
+                <div class="result-label">🚫 IGNORED — NOT A CHEST X-RAY</div>
+                <div class="result-conf">Reason: {reason}</div>
+                <div class="result-sub">This upload was logged to history but skipped before inference.</div>
             </div>
             """, unsafe_allow_html=True)
+            st.image(pil_img, width=320, caption="Ignored upload")
+        else:
+            img_batch, orig_rgb = preprocess_pil(pil_img)
 
-            st.progress(min(max(confidence, 0.0), 1.0))
+            with st.spinner("Running real-time inference and generating Grad-CAM..."):
+                t0 = time.perf_counter()
+                pred_prob = float(model.predict(img_batch, verbose=0)[0][0])
+                heatmap = make_gradcam(img_batch, model)
+                inference_ms = (time.perf_counter() - t0) * 1000.0
 
-            st.markdown(f"""
-            <div class="metric-grid">
-                <div class="metric-box">
-                    <div class="metric-val">{pred_prob:.3f}</div>
-                    <div class="metric-lbl">Pneumonia P</div>
+                label = "PNEUMONIA" if pred_prob >= 0.5 else "NORMAL"
+                confidence = pred_prob if pred_prob >= 0.5 else (1.0 - pred_prob)
+
+                orig_disp, heat_only, cam_overlay = overlay_gradcam(orig_rgb, heatmap)
+
+            ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            append_history({
+                "timestamp": ts,
+                "filename": uploaded_file.name,
+                "source": "single",
+                "status": label,
+                "confidence_pct": round(confidence * 100, 2),
+                "pneumonia_prob": round(pred_prob, 4),
+                "inference_ms": round(inference_ms, 1),
+                "reason": "Valid chest X-ray",
+            })
+            st.toast(f"✅ Logged {label} ({confidence*100:.1f}%) in {inference_ms:.0f} ms", icon="⚡")
+
+            pil_overlay = Image.fromarray(cam_overlay)
+            buf = io.BytesIO()
+            pil_overlay.save(buf, format="PNG")
+            overlay_bytes = buf.getvalue()
+
+            col1, col2, col3 = st.columns([1.1, 1.1, 1.0], gap="large")
+
+            with col1:
+                st.markdown("#### 🩻 Original X-Ray")
+                st.image(orig_disp, use_container_width=True, caption=f"Uploaded: {uploaded_file.name}")
+
+            with col2:
+                st.markdown("#### 🔥 Grad-CAM Attention Overlay")
+                st.image(cam_overlay, use_container_width=True)
+                st.caption("Red/Yellow = highest contribution • Blue = low contribution")
+
+            with col3:
+                st.markdown("#### 🎯 Real-Time Prediction")
+                card_cls = "result-pneumonia" if label == "PNEUMONIA" else "result-normal"
+                st.markdown(f"""
+                <div class="result-card {card_cls}">
+                    <div class="result-label">{label}</div>
+                    <div class="result-conf">Confidence: {confidence * 100:.2f}%</div>
+                    <div class="result-sub">Raw Pneumonia Probability: {pred_prob:.4f}</div>
+                    <div class="result-sub">⚡ Inference + Grad-CAM: {inference_ms:.1f} ms</div>
                 </div>
-                <div class="metric-box">
-                    <div class="metric-val">{(1 - pred_prob):.3f}</div>
-                    <div class="metric-lbl">Normal P</div>
-                </div>
-                <div class="metric-box">
-                    <div class="metric-val">224px</div>
-                    <div class="metric-lbl">Model Input</div>
-                </div>
-            </div>
-            """, unsafe_allow_html=True)
+                """, unsafe_allow_html=True)
 
-            st.write("")
-            st.download_button(
-                label="⬇️ Download Grad-CAM PNG",
-                data=overlay_bytes,
-                file_name=f"gradcam_{uploaded_file.name.rsplit('.', 1)[0]}.png",
-                mime="image/png",
-                use_container_width=True,
-            )
+                st.progress(min(max(confidence, 0.0), 1.0))
 
-            with st.expander("View standalone heatmap only"):
-                st.image(heat_only, use_container_width=True, caption="Jet colormap heatmap (7×7 upscaled)")
+                st.markdown(f"""
+                <div class="metric-grid">
+                    <div class="metric-box">
+                        <div class="metric-val">{pred_prob:.3f}</div>
+                        <div class="metric-lbl">Pneumonia P</div>
+                    </div>
+                    <div class="metric-box">
+                        <div class="metric-val">{(1 - pred_prob):.3f}</div>
+                        <div class="metric-lbl">Normal P</div>
+                    </div>
+                    <div class="metric-box">
+                        <div class="metric-val">{inference_ms:.0f} ms</div>
+                        <div class="metric-lbl">Latency</div>
+                    </div>
+                </div>
+                """, unsafe_allow_html=True)
+
+                st.write("")
+                st.download_button(
+                    label="⬇️ Download Grad-CAM PNG",
+                    data=overlay_bytes,
+                    file_name=f"gradcam_{uploaded_file.name.rsplit('.', 1)[0]}.png",
+                    mime="image/png",
+                    use_container_width=True,
+                )
+
+                with st.expander("View standalone heatmap only"):
+                    st.image(heat_only, use_container_width=True)
 
     elif uploaded_file is not None and not model_ready:
         st.warning("Please fix model loading first.")
     else:
-        st.info("Drag and drop or browse a Chest X-ray image above to run analysis.")
+        st.info("Upload a Chest X-ray image above. Non-X-rays are automatically ignored and logged.")
 
 # ---------------------------------------------------------
-#  TAB 2 — BATCH PREDICTION + CSV DOWNLOAD
+#  TAB 2 — BATCH
 # ---------------------------------------------------------
 with tab_batch:
     st.markdown(
-        "Upload multiple Chest X-ray images at once. The app classifies each image and lets you "
-        "export all predictions as a **CSV file**."
+        "Upload multiple Chest X-ray images. Non-X-rays are automatically ignored, "
+        "and every result is stored in the live history tab."
     )
     batch_files = st.file_uploader(
         "Upload multiple X-rays (JPG / PNG)",
@@ -497,30 +638,83 @@ with tab_batch:
         rows = []
         previews = []
 
-        with st.spinner(f"Processing {len(batch_files)} images..."):
-            for f in batch_files:
-                try:
-                    pil_img = Image.open(f).convert("RGB")
+        progress_bar = st.progress(0)
+        status_text = st.empty()
+        total_files = len(batch_files)
+
+        for idx, f in enumerate(batch_files):
+            status_text.caption(f"Processing {idx + 1}/{total_files}: {f.name}")
+            try:
+                pil_img = Image.open(f).convert("RGB")
+                valid_xray, reason = is_chest_xray(pil_img)
+                ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+                if not valid_xray:
+                    append_history({
+                        "timestamp": ts,
+                        "filename": f.name,
+                        "source": "batch",
+                        "status": "IGNORED",
+                        "confidence_pct": 0.0,
+                        "pneumonia_prob": "",
+                        "inference_ms": 0.0,
+                        "reason": reason,
+                    })
+                    rows.append({
+                        "Filename": f.name,
+                        "Prediction": "IGNORED (Not X-Ray)",
+                        "Confidence (%)": 0.0,
+                        "Pneumonia Probability": "",
+                        "Normal Probability": "",
+                        "Latency (ms)": 0.0,
+                        "Reason": reason,
+                    })
+                    previews.append((f.name, np.array(pil_img.resize((180, 180))), "IGNORED", 0.0))
+                else:
                     img_batch, orig_rgb = preprocess_pil(pil_img)
+                    t0 = time.perf_counter()
                     prob = float(model.predict(img_batch, verbose=0)[0][0])
+                    inference_ms = (time.perf_counter() - t0) * 1000.0
                     lbl = "PNEUMONIA" if prob >= 0.5 else "NORMAL"
                     conf = prob if prob >= 0.5 else (1.0 - prob)
+
+                    append_history({
+                        "timestamp": ts,
+                        "filename": f.name,
+                        "source": "batch",
+                        "status": lbl,
+                        "confidence_pct": round(conf * 100, 2),
+                        "pneumonia_prob": round(prob, 4),
+                        "inference_ms": round(inference_ms, 1),
+                        "reason": "Valid chest X-ray",
+                    })
+
                     rows.append({
                         "Filename": f.name,
                         "Prediction": lbl,
                         "Confidence (%)": round(conf * 100, 2),
                         "Pneumonia Probability": round(prob, 4),
                         "Normal Probability": round(1.0 - prob, 4),
+                        "Latency (ms)": round(inference_ms, 1),
+                        "Reason": "Valid chest X-ray",
                     })
                     previews.append((f.name, np.array(pil_img.resize((180, 180))), lbl, conf))
-                except Exception as ex:
-                    rows.append({
-                        "Filename": f.name,
-                        "Prediction": f"ERROR: {ex}",
-                        "Confidence (%)": 0.0,
-                        "Pneumonia Probability": 0.0,
-                        "Normal Probability": 0.0,
-                    })
+
+            except Exception as ex:
+                rows.append({
+                    "Filename": f.name,
+                    "Prediction": f"ERROR: {ex}",
+                    "Confidence (%)": 0.0,
+                    "Pneumonia Probability": "",
+                    "Normal Probability": "",
+                    "Latency (ms)": 0.0,
+                    "Reason": str(ex),
+                })
+
+            progress_bar.progress((idx + 1) / total_files)
+
+        status_text.caption("✅ Batch complete")
+        st.toast(f"Processed {total_files} images", icon="📦")
 
         df = pd.DataFrame(rows)
         st.markdown("#### 📋 Batch Results")
@@ -530,13 +724,14 @@ with tab_batch:
         with c1:
             counts = df["Prediction"].value_counts().to_dict()
             st.markdown("##### Summary")
-            st.write(f"**Total Images:** {len(df)}")
+            st.write(f"**Total Uploaded:** {len(df)}")
             st.write(f"**PNEUMONIA:** {counts.get('PNEUMONIA', 0)}")
             st.write(f"**NORMAL:** {counts.get('NORMAL', 0)}")
+            st.write(f"**IGNORED (Not X-Ray):** {counts.get('IGNORED (Not X-Ray)', 0)}")
 
             csv_bytes = df.to_csv(index=False).encode("utf-8")
             st.download_button(
-                label="⬇️ Download Results as CSV",
+                label="⬇️ Download Batch Results CSV",
                 data=csv_bytes,
                 file_name="mediscan_batch_predictions.csv",
                 mime="text/csv",
@@ -549,12 +744,100 @@ with tab_batch:
             for i, (fname, thumb, lbl, conf) in enumerate(previews[:10]):
                 with cols[i % 5]:
                     st.image(thumb, use_container_width=True)
-                    color = "🔴" if lbl == "PNEUMONIA" else "🟢"
-                    st.caption(f"{color} {lbl} ({conf*100:.1f}%)\n{fname[:16]}")
+                    if lbl == "IGNORED":
+                        st.caption(f"⚪ IGNORED\n{fname[:16]}")
+                    else:
+                        color = "🔴" if lbl == "PNEUMONIA" else "🟢"
+                        st.caption(f"{color} {lbl} ({conf*100:.1f}%)\n{fname[:16]}")
     elif batch_files and not model_ready:
         st.warning("Model not loaded.")
     else:
-        st.info("Upload multiple X-ray files above to generate a batch CSV report.")
+        st.info("Upload multiple X-ray files above to generate a batch report.")
+
+# ---------------------------------------------------------
+#  TAB 3 — REAL-TIME HISTORY & ANALYTICS
+# ---------------------------------------------------------
+with tab_history:
+    hist = st.session_state.get("prediction_history", [])
+
+    st.markdown("### 📈 Live Prediction History & Analytics")
+
+    if not hist:
+        st.info("No scans yet. Run a Single or Batch prediction to populate the live history.")
+    else:
+        dfh = pd.DataFrame(hist, columns=HISTORY_COLS)
+
+        total_scans = len(dfh)
+        n_pneumonia = int((dfh["status"] == "PNEUMONIA").sum())
+        n_normal = int((dfh["status"] == "NORMAL").sum())
+        n_ignored = int((dfh["status"] == "IGNORED").sum())
+        valid_ms = pd.to_numeric(dfh["inference_ms"], errors="coerce").fillna(0)
+        avg_ms = float(valid_ms[valid_ms > 0].mean()) if (valid_ms > 0).any() else 0.0
+
+        m1, m2, m3, m4, m5 = st.columns(5)
+        m1.metric("Total Scans", total_scans)
+        m2.metric("Pneumonia", n_pneumonia)
+        m3.metric("Normal", n_normal)
+        m4.metric("Ignored", n_ignored)
+        m5.metric("Avg Latency", f"{avg_ms:.0f} ms")
+
+        st.divider()
+        c_left, c_right = st.columns([1.1, 1.4])
+
+        with c_left:
+            st.markdown("#### 📊 Status Distribution")
+            dist = dfh["status"].value_counts()
+            fig, ax = plt.subplots(figsize=(5, 3.6))
+            fig.patch.set_alpha(0.0)
+            ax.set_facecolor((0, 0, 0, 0))
+            colors_map = {"PNEUMONIA": "#ef4444", "NORMAL": "#10b981", "IGNORED": "#94a3b8"}
+            bar_colors = [colors_map.get(k, "#38bdf8") for k in dist.index]
+            ax.bar(dist.index, dist.values, color=bar_colors)
+            ax.tick_params(colors="#cbd5e1")
+            for spine in ax.spines.values():
+                spine.set_color((1, 1, 1, 0.15))
+            ax.set_ylabel("Count", color="#94a3b8")
+            st.pyplot(fig, use_container_width=True)
+            plt.close(fig)
+
+        with c_right:
+            st.markdown("#### 🕒 Recent Timeline")
+            recent = dfh.tail(12).iloc[::-1].copy()
+            st.dataframe(recent, use_container_width=True, hide_index=True)
+
+        st.divider()
+        st.markdown("#### 🗂️ Full History Log")
+        filter_opt = st.selectbox("Filter by status", ["ALL", "PNEUMONIA", "NORMAL", "IGNORED"])
+        view = dfh if filter_opt == "ALL" else dfh[dfh["status"] == filter_opt]
+        st.dataframe(view.iloc[::-1], use_container_width=True, hide_index=True)
+
+        d1, d2, d3 = st.columns(3)
+        with d1:
+            hist_csv = dfh.to_csv(index=False).encode("utf-8")
+            st.download_button(
+                label="⬇️ Download Full History CSV",
+                data=hist_csv,
+                file_name="mediscan_prediction_history.csv",
+                mime="text/csv",
+                use_container_width=True,
+            )
+        with d2:
+            if st.button("🔄 Refresh History", use_container_width=True):
+                st.rerun()
+        with d3:
+            if st.button("🗑️ Clear History", use_container_width=True):
+                st.session_state["prediction_history"] = []
+                save_history_to_csv()
+                st.toast("History cleared", icon="🧹")
+                st.rerun()
 
 # =========================================================
 #  FOOTER
+# =========================================================
+st.markdown("""
+<div class="footer-note">
+    <b>⚠️ Medical Disclaimer:</b> MediScan is an educational/research prototype developed for the
+    CodeAnova Machine Learning Internship. It is <b>not</b> FDA/CE certified and must <b>not</b>
+    be used as a substitute for professional medical diagnosis.
+</div>
+""", unsafe_allow_html=True)

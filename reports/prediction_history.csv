@@ -1,0 +1,2 @@
+timestamp,filename,source,status,confidence_pct,pneumonia_prob,inference_ms,reason
+2026-12-15 17:56:27,chest x ray.jpg,single,PNEUMONIA,87.76,0.8776,5412.8,Valid chest X-ray
