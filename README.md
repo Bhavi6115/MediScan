@@ -1,4 +1,4 @@
-# 🩻 MediScan — AI-Powered Pneumonia Detection
+# 🩻 MediScan — Medical Image Classification System
 
 ### Medical Image Classification Using Deep Learning & Explainable AI
 
