@@ -630,7 +630,7 @@ Potential future enhancements include:
 
 **Internship:** 15-Day Machine Learning / Deep Learning Internship
 
-**Organization:** CodeAnova
+**Organization:** Code-A-Nova
 
 **Domain:** Machine Learning and Deep Learning
 
@@ -642,6 +642,9 @@ Potential future enhancements include:
 
 ## 🌐 Live Web Application
 - **Deployed App:** https://bhavi6115-mediscan-appstreamlit-app-wcsivc.streamlit.app/
+
+## 🎥 Presentation & Live Demo Video
+- **YouTube (Unlisted):** https://www.youtube.com/watch?v=RNqyA2gfp4M&feature=youtu.be
 
 ---
 
