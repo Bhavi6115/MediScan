@@ -24,8 +24,8 @@ os.makedirs(REPORTS_DIR, exist_ok=True)
 
 HISTORY_CSV = os.path.join(REPORTS_DIR, "prediction_history.csv")
 
-# ⚠️ PASTE YOUR GOOGLE DRIVE FILE ID HERE (same one used in deployed app):
-GDRIVE_FILE_ID = "1EacaSjSELXFhNg7X47WAR_Cpwc6iQrUM"
+# ⚠️ PASTE YOUR GOOGLE DRIVE FILE ID HERE:
+GDRIVE_FILE_ID = "PASTE_YOUR_DRIVE_FILE_ID_HERE"
 
 IMG_SIZE = (224, 224)
 DISPLAY_SIZE = (512, 512)
@@ -244,32 +244,81 @@ section[data-testid="stSidebar"] {
 
 
 # =========================================================
-#  X-RAY GUARD
+#  UPGRADED X-RAY GUARD (REJECTS PHOTOS + DARK/BRIGHT UI SCREENSHOTS)
 # =========================================================
 def is_chest_xray(pil_img: Image.Image):
+    """
+    Rejects non-radiographs:
+    - Color photos/selfies
+    - Bright or dark-mode UI/code screenshots
+    - Text-heavy images, logos, blank images
+    - Non-symmetric / extreme aspect ratio images
+    Returns: (is_valid: bool, reason: str)
+    """
     rgb = pil_img.convert("RGB")
     arr = np.array(rgb, dtype=np.float32)
     h, w, _ = arr.shape
     gray = np.mean(arr, axis=2)
 
-    channel_spread = float(np.mean(np.max(arr, axis=2) - np.min(arr, axis=2)))
-    if channel_spread > 18.0:
-        return False, "Color photograph detected. Chest X-rays must be grayscale/monochrome."
+    # 1. Color check using 95th percentile (catches colored UI accents in dark screenshots too)
+    spread = np.max(arr, axis=2) - np.min(arr, axis=2)
+    mean_spread = float(np.mean(spread))
+    p95_spread = float(np.percentile(spread, 95))
+    if mean_spread > 14.0 or p95_spread > 24.0:
+        return False, "Color photograph / UI screenshot detected. Chest X-rays must be grayscale/monochrome."
 
-    if float(gray.std()) < 12.0:
-        return False, "Image is nearly blank or has almost no radiographic contrast."
+    # 2. Blank / near-constant image check
+    if float(gray.std()) < 14.0:
+        return False, "Image is nearly blank or lacks radiographic contrast."
 
+    # 3. Aspect ratio check (rejects 16:9 desktop screenshots, panoramas, thin strips)
     aspect = w / max(h, 1)
-    if aspect < 0.40 or aspect > 2.00:
-        return False, f"Unusual aspect ratio ({aspect:.2f}). Expected a square/portrait chest radiograph."
+    if aspect < 0.45 or aspect > 1.55:
+        return False, f"Non-radiograph aspect ratio ({aspect:.2f}). Expected a square/portrait chest X-ray."
 
+    # 4. Flat-region check (UI panels/backgrounds have huge solid-color flat areas)
+    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+    grad_mag = np.sqrt(gx * gx + gy * gy)
+
+    flat_ratio = float(np.mean(grad_mag < 2.5))
+    if flat_ratio > 0.52:
+        return False, "Large flat UI/background regions detected. This looks like a screenshot, not an X-ray."
+
+    # 5. Axis-aligned edge check (UI borders + text are strictly horizontal/vertical)
+    strong_edges = grad_mag > 25.0
+    edge_count = int(np.sum(strong_edges))
+    if edge_count > 0:
+        gx_s = np.abs(gx[strong_edges])
+        gy_s = np.abs(gy[strong_edges])
+        axis_aligned = np.mean((gx_s < 0.18 * gy_s) | (gy_s < 0.18 * gx_s))
+        if float(axis_aligned) > 0.84:
+            return False, "Sharp horizontal/vertical UI or text edges detected (screenshot/code image)."
+
+    # 6. Bimodal extreme black/white check (dark-mode IDE/screenshots have mostly pure dark + bright text)
+    dark_extreme = float(np.mean(gray < 22.0))
+    bright_extreme = float(np.mean(gray > 238.0))
+    if (dark_extreme + bright_extreme) > 0.68:
+        return False, "High-contrast dark/light UI pattern detected. Not a chest radiograph."
+
+    # 7. Central chest region must contain genuine radiographic texture (not flat dark UI panel)
+    y1, y2 = int(h * 0.20), int(h * 0.80)
+    x1, x2 = int(w * 0.20), int(w * 0.80)
+    center = gray[y1:y2, x1:x2]
+    center_std = float(np.std(center))
+    center_grad = float(np.mean(grad_mag[y1:y2, x1:x2] > 4.0))
+    if center_std < 18.0 or center_grad < 0.20:
+        return False, "Central region lacks lung/rib radiographic texture (looks like a UI screenshot or flat graphic)."
+
+    # 8. Bilateral symmetry check (left vs right lung fields)
     small = cv2.resize(gray, (128, 128))
     sym_corr = float(np.corrcoef(small.flatten(), np.fliplr(small).flatten())[0, 1])
-    if sym_corr < 0.18:
+    if sym_corr < 0.22:
         return False, "Image lacks bilateral chest symmetry. This does not appear to be a chest X-ray."
 
-    border_mask = np.zeros_like(gray, dtype=bool)
+    # 9. Bright background photo check (regular bright-background photos)
     b = max(2, int(min(h, w) * 0.08))
+    border_mask = np.zeros_like(gray, dtype=bool)
     border_mask[:b, :] = True
     border_mask[-b:, :] = True
     border_mask[:, :b] = True
@@ -284,7 +333,6 @@ def is_chest_xray(pil_img: Image.Image):
         gray[-ch:, -cw:],
     ]
     corner_mean = float(np.mean([c.mean() for c in corners]))
-
     if corner_mean > 140.0 and dark_border_ratio < 0.02:
         return False, "Bright background detected. This looks like a regular photo, not a chest radiograph."
 
@@ -378,7 +426,6 @@ def load_model():
             "or set GDRIVE_FILE_ID in app/streamlit_app.py."
         )
 
-    # One-time warmup so first user scan doesn't pay TensorFlow tracing overhead
     try:
         dummy = tf.zeros((1, IMG_SIZE[0], IMG_SIZE[1], 3), dtype=tf.float32)
         _ = loaded_model(dummy, training=False)
@@ -389,7 +436,7 @@ def load_model():
 
 
 # =========================================================
-#  GRAD-CAM ENGINE (NO DUPLICATE PREDICT)
+#  GRAD-CAM ENGINE
 # =========================================================
 def make_gradcam(img_array, model):
     base_model = model.layers[0]
@@ -447,7 +494,7 @@ st.markdown("""
     <div class="hero-subtitle">
         Real-time Chest X-ray classification with <b>ResNet50 Transfer Learning</b>,
         <b>Grad-CAM Explainability</b>, live inference latency (<b>&lt;3s/image</b>), and prediction history.
-        Non-X-ray uploads are automatically ignored.
+        Non-X-ray uploads (photos, logos, UI/code screenshots) are automatically ignored.
     </div>
     <div class="badge-row">
         <span class="pill">ResNet50 Fine-Tuned</span>
@@ -488,6 +535,13 @@ with st.sidebar:
     st.metric("Fine-Tuned ResNet50", "95.27%", "+12.53% vs baseline")
     st.metric("Test ROC-AUC", "0.928")
     st.metric("EfficientNet-B0 (2 ep)", "75.70%")
+
+    st.divider()
+    st.markdown("### 🛡️ X-Ray Guard")
+    st.caption(
+        "Rejects color photos, selfies, logos, bright photos, and both bright/dark-mode "
+        "UI or code screenshots before inference."
+    )
 
     st.divider()
     st.markdown("### 🕒 Session Summary")
@@ -551,19 +605,16 @@ with tab_single:
             img_batch, orig_rgb = preprocess_pil(pil_img)
 
             with st.spinner("Running real-time inference and generating Grad-CAM..."):
-                # Time pure inference only (PDF constraint: <3 seconds per image)
                 t0 = time.perf_counter()
                 pred_prob = float(model.predict(img_batch, verbose=0)[0][0])
                 inference_ms = (time.perf_counter() - t0) * 1000.0
 
-                # Time Grad-CAM separately
                 t1 = time.perf_counter()
                 heatmap = make_gradcam(img_batch, model)
                 gradcam_ms = (time.perf_counter() - t1) * 1000.0
 
                 label = "PNEUMONIA" if pred_prob >= 0.5 else "NORMAL"
                 confidence = pred_prob if pred_prob >= 0.5 else (1.0 - pred_prob)
-
                 orig_disp, heat_only, cam_overlay = overlay_gradcam(orig_rgb, heatmap)
 
             ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -644,15 +695,15 @@ with tab_single:
     elif uploaded_file is not None and not model_ready:
         st.warning("Please fix model loading first.")
     else:
-        st.info("Upload a Chest X-ray image above. Non-X-rays are automatically ignored and logged.")
+        st.info("Upload a Chest X-ray image above. Non-X-rays (photos, screenshots) are automatically ignored and logged.")
 
 # ---------------------------------------------------------
 #  TAB 2 — BATCH
 # ---------------------------------------------------------
 with tab_batch:
     st.markdown(
-        "Upload multiple Chest X-ray images. Non-X-rays are automatically ignored, "
-        "and every result is stored in the live history tab."
+        "Upload multiple Chest X-ray images. Non-X-rays (photos, logos, UI/code screenshots) "
+        "are automatically ignored, and every result is stored in the live history tab."
     )
     batch_files = st.file_uploader(
         "Upload multiple X-rays (JPG / PNG)",
@@ -700,7 +751,6 @@ with tab_batch:
                 else:
                     img_batch, orig_rgb = preprocess_pil(pil_img)
 
-                    # Pure inference timing (<3s per image)
                     t0 = time.perf_counter()
                     prob = float(model.predict(img_batch, verbose=0)[0][0])
                     inference_ms = (time.perf_counter() - t0) * 1000.0
